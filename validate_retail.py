@@ -112,9 +112,11 @@ HOUR_PATTERNS = [
 BENCHMARKS = {
     "luxury_jewelry": (1250, 1500),
     "specialty_apparel": (600, 850),
+    "beauty_skincare": (800, 1100),
     "furniture_home": (400, 550),
     "art_gallery": (350, 500),
     "adult_novelty": (400, 600),
+    "food_beverage": (500, 750),
     "general_retail": (450, 600),
 }
 
@@ -313,39 +315,44 @@ def phase1(name: str, domain: str) -> ValidationResult:
     return result
 
 
+def _word_match(keyword: str, text: str) -> bool:
+    """Match a keyword using word boundaries to avoid substring false positives."""
+    return bool(re.search(r'\b' + re.escape(keyword) + r'\b', text))
+
+
 def _infer_product_type(text: str, title: str, meta: str) -> str:
     priority_text = f"{title} {meta}"
-    categories = []
     mapping = [
         ("jewelry", ["jewelry", "jewellery", "necklace", "bracelet", "earring", "gemstone"]),
-        ("apparel", ["clothing", "apparel", "dress", "shirt", "fashion", "wear"]),
-        ("footwear", ["shoe", "sneaker", "boot", "sandal", "footwear"]),
-        ("furniture", ["furniture", "sofa", "couch", "table", "desk", "bed frame"]),
-        ("home goods", ["home decor", "candle", "pillow", "vase", "home goods"]),
-        ("art", ["fine art", "painting", "sculpture", "gallery", "artwork"]),
-        ("beauty & skincare", ["skincare", "beauty", "cosmetic", "makeup", "serum"]),
-        ("food & beverage", ["coffee", "tea", "chocolate", "bakery", "restaurant"]),
-        ("electronics", ["electronics", "gadget", "headphone", "speaker"]),
+        ("apparel", ["clothing", "apparel", "dresses", "shirts", "fashion"]),
+        ("footwear", ["shoes", "sneakers", "boots", "sandals", "footwear"]),
+        ("furniture", ["furniture", "sofa", "couch", "dining table", "desk", "bed frame"]),
+        ("home goods", ["home decor", "candles", "pillow", "vase", "home goods"]),
+        ("art", ["fine art", "paintings", "sculpture", "art gallery", "artwork"]),
+        ("beauty & skincare", ["skincare", "beauty", "cosmetics", "makeup", "serum"]),
+        ("food & beverage", ["coffee", "tea shop", "chocolate", "bakery", "restaurant"]),
+        ("electronics", ["electronics", "gadget", "headphones", "speaker"]),
         ("pet products", ["pet food", "dog food", "cat food", "pet supplies"]),
-        ("outdoor & sports", ["outdoor", "camping", "hiking", "cycling", "fitness"]),
+        ("outdoor & sports", ["outdoor gear", "camping", "hiking", "cycling", "fitness"]),
         ("adult novelty", ["sex toy", "adult novelty", "vibrator", "pleasure"]),
-        ("wellness", ["wellness", "supplement", "vitamin", "aromatherapy"]),
+        ("wellness", ["wellness", "supplements", "vitamins", "aromatherapy"]),
         ("gifts & stationery", ["gift shop", "stationery", "greeting card"]),
         ("eyewear", ["eyewear", "glasses", "sunglasses", "optical"]),
     ]
 
-    # Prefer matches from title/meta (more reliable signal)
+    # Score each category by keyword match count, with title/meta matches
+    # weighted more heavily
+    scored: list[tuple[int, str]] = []
     for cat, keywords in mapping:
-        if any(kw in priority_text for kw in keywords):
-            categories.append(cat)
+        title_hits = sum(1 for kw in keywords if _word_match(kw, priority_text))
+        body_hits = sum(1 for kw in keywords if _word_match(kw, text))
+        score = title_hits * 5 + body_hits
+        if score > 0:
+            scored.append((score, cat))
 
-    if not categories:
-        for cat, keywords in mapping:
-            if any(kw in text for kw in keywords):
-                categories.append(cat)
-
-    # Keep at most 3 most relevant categories
-    return ", ".join(categories[:3]) if categories else "general retail"
+    scored.sort(key=lambda x: x[0], reverse=True)
+    categories = [cat for _, cat in scored[:3]]
+    return ", ".join(categories) if categories else "general retail"
 
 
 # ---------------------------------------------------------------------------
@@ -522,7 +529,6 @@ def _extract_inline_json_stores(soup: BeautifulSoup) -> list[dict]:
         if len(text) < 50:
             continue
 
-        # Look for JSON arrays/objects containing address-like data
         json_patterns = [
             r'(?:stores|locations|markers|pins)\s*[=:]\s*(\[[\s\S]*?\]);',
             r'(?:stores|locations|markers|pins)\s*[=:]\s*(\{[\s\S]*?\});',
@@ -546,12 +552,40 @@ def _extract_inline_json_stores(soup: BeautifulSoup) -> list[dict]:
                                 stores.extend(data)
                 except (json.JSONDecodeError, IndexError):
                     continue
+
+        # Handle Shopify metaobject-style store data with storeName/streetAddress
+        if '"storeName"' in text and '"streetAddress"' in text:
+            store_pattern = re.compile(
+                r'"storeName"\s*:\s*"([^"]*)"[^}]*?'
+                r'"streetAddress"\s*:\s*"([^"]*)"[^}]*?'
+                r'"city"\s*:\s*"([^"]*)"',
+                re.DOTALL,
+            )
+            for m in store_pattern.finditer(text):
+                name, street, city = m.group(1), m.group(2), m.group(3)
+                if street:
+                    state_m = re.search(
+                        r'"(?:state|province|region)"\s*:\s*"([^"]*)"',
+                        text[m.end():m.end() + 300],
+                    )
+                    state = state_m.group(1) if state_m else ""
+                    stores.append({
+                        "name": name,
+                        "address": street,
+                        "city": city,
+                        "state": state,
+                    })
     return stores
 
 
-def _extract_locations_from_api(stores: list[dict], source_url: str) -> list[Location]:
+def _extract_locations_from_api(
+    stores: list[dict], source_url: str, brand_name: str = "",
+) -> list[Location]:
     """Convert API store data into Location objects."""
     locations = []
+    brand_lower = brand_name.lower().strip()
+    brand_words = set(brand_lower.split())
+
     for store in stores:
         addr_parts = []
         for key in ["address", "street", "address1", "street_address"]:
@@ -571,15 +605,74 @@ def _extract_locations_from_api(stores: list[dict], source_url: str) -> list[Loc
                 addr_parts.append(str(store[key]))
                 break
 
-        if addr_parts:
-            full_addr = ", ".join(addr_parts)
-            locations.append(Location(
-                address=full_addr,
-                source_url=source_url,
-                is_brand_owned=True,
-                has_hours=True,
-            ))
+        if not addr_parts:
+            continue
+
+        full_addr = ", ".join(addr_parts)
+
+        is_brand_owned = True
+        store_name = ""
+        for key in ["name", "storeName", "store_name", "title"]:
+            if store.get(key):
+                store_name = str(store[key])
+                break
+
+        if store_name and brand_lower:
+            name_lower = store_name.lower()
+            name_has_brand = (
+                brand_lower in name_lower
+                or any(w in name_lower for w in brand_words if len(w) > 3)
+            )
+            name_has_third_party = any(
+                s in name_lower for s in THIRD_PARTY_SIGNALS
+            )
+            if not name_has_brand and not name_has_third_party:
+                is_brand_owned = _looks_like_brand_owned_location(name_lower)
+
+        locations.append(Location(
+            address=full_addr,
+            source_url=source_url,
+            is_brand_owned=is_brand_owned,
+            has_hours=True,
+            context_snippet=store_name,
+        ))
     return locations
+
+
+def _looks_like_brand_owned_location(name: str) -> bool:
+    """Return True if the name looks like a brand-owned location name
+    (e.g. 'SoHo', 'Downtown', 'Flagship', 'Auckland - Britomart')
+    rather than a third-party business (e.g. 'Eagle Eye Outfitters', 'BROWN'S SHOE FIT CO')."""
+    brand_owned_signals = [
+        "flagship", "outlet", "downtown", "uptown", "midtown",
+        "pop-up", "popup",
+    ]
+    if any(p in name for p in brand_owned_signals):
+        return True
+
+    # City - Location pattern (common for brand-owned stores)
+    if " - " in name:
+        return True
+
+    third_party_signals = [
+        "inc", "llc", "ltd", "corp", "company", "co.",
+        "enterprises", "enterprise", "associates",
+        "outfitter", "bootery", "shoe fit", "footwear",
+        "surf shop", "clothing", "sport",
+    ]
+    if any(s in name for s in third_party_signals):
+        return False
+
+    # ALL CAPS names with more than one word are usually third-party businesses
+    words = name.split()
+    if len(words) >= 2 and name == name.upper() and len(name) > 8:
+        return False
+
+    # Names with possessives (e.g. "BROWN'S") suggest third-party businesses
+    if re.search(r"'s\b", name, re.IGNORECASE):
+        return False
+
+    return False
 
 
 def _is_noise_address(addr: str) -> bool:
@@ -667,14 +760,14 @@ def phase2(result: ValidationResult) -> ValidationResult:
 
     # Try Shopify store locator API
     api_stores = _try_shopify_api(base)
-    api_locations = _extract_locations_from_api(api_stores, base + "/api")
+    api_locations = _extract_locations_from_api(api_stores, base + "/api", result.name)
 
     # Try extracting from inline JSON in page scripts
     for source_url, soup in all_soups:
         if _is_location_page(source_url):
             inline_stores = _extract_inline_json_stores(soup)
             api_locations.extend(
-                _extract_locations_from_api(inline_stores, source_url)
+                _extract_locations_from_api(inline_stores, source_url, result.name)
             )
 
     all_locations: list[Location] = list(api_locations)
@@ -700,6 +793,18 @@ def phase2(result: ValidationResult) -> ValidationResult:
             text = _visible_text(soup)
             text_locs = _extract_addresses_from_text(text, source_url, result.name)
             for loc in text_locs:
+                norm = re.sub(r"\s+", " ", loc.address.lower())
+                if norm not in seen_addrs:
+                    seen_addrs.add(norm)
+                    all_locations.append(loc)
+
+    # Check footer for store addresses (many single-location stores only list
+    # their address in the site footer)
+    if not all_locations and homepage_soup:
+        for footer in homepage_soup.find_all("footer"):
+            footer_text = _visible_text(footer)
+            footer_locs = _extract_addresses_from_text(footer_text, base, result.name)
+            for loc in footer_locs:
                 norm = re.sub(r"\s+", " ", loc.address.lower())
                 if norm not in seen_addrs:
                     seen_addrs.add(norm)
@@ -741,6 +846,8 @@ def phase2(result: ValidationResult) -> ValidationResult:
         )
     else:
         result.phase2_status = "NO RETAIL"
+        third_party_count = sum(1 for l in all_locations if not l.is_brand_owned)
+        office_count = sum(1 for l in all_locations if l.is_office_only)
         js_note = ""
         if js_locator_detected:
             js_note = (
@@ -749,7 +856,8 @@ def phase2(result: ValidationResult) -> ValidationResult:
             )
         result.reasoning_parts.append(
             f"No brand-owned retail locations found. "
-            f"Total addresses scanned: {len(all_locations)}. "
+            f"Total addresses scanned: {len(all_locations)} "
+            f"(third-party: {third_party_count}, office-only: {office_count}). "
             f"Retail signals: {retail_signal_count}. "
             f"Third-party locator page: {third_party_page}.{js_note}"
         )
@@ -771,14 +879,22 @@ def phase3(result: ValidationResult) -> ValidationResult:
         benchmark = BENCHMARKS["luxury_jewelry"]
         sqft = SQFT_DEFAULTS["boutique_gallery"]
         category = "luxury/jewelry"
+    elif any(kw in products_lower for kw in ["beauty", "skincare", "cosmetic"]):
+        benchmark = BENCHMARKS["beauty_skincare"]
+        sqft = SQFT_DEFAULTS["boutique_gallery"]
+        category = "beauty/skincare"
     elif any(kw in products_lower for kw in ["apparel", "fashion", "footwear"]):
         benchmark = BENCHMARKS["specialty_apparel"]
         sqft = SQFT_DEFAULTS["standard_retail"]
         category = "specialty apparel"
-    elif any(kw in products_lower for kw in ["furniture", "home goods"]):
+    elif "furniture" in products_lower:
         benchmark = BENCHMARKS["furniture_home"]
         sqft = SQFT_DEFAULTS["furniture_showroom"]
         category = "furniture/home goods"
+    elif "home goods" in products_lower:
+        benchmark = BENCHMARKS["furniture_home"]
+        sqft = SQFT_DEFAULTS["standard_retail"]
+        category = "home goods"
     elif "art" in products_lower or "gallery" in products_lower:
         benchmark = BENCHMARKS["art_gallery"]
         sqft = SQFT_DEFAULTS["boutique_gallery"]
@@ -787,6 +903,10 @@ def phase3(result: ValidationResult) -> ValidationResult:
         benchmark = BENCHMARKS["adult_novelty"]
         sqft = SQFT_DEFAULTS["standard_retail"]
         category = "adult novelty"
+    elif any(kw in products_lower for kw in ["food", "beverage", "coffee", "bakery"]):
+        benchmark = BENCHMARKS["food_beverage"]
+        sqft = SQFT_DEFAULTS["boutique_gallery"]
+        category = "food & beverage"
     else:
         benchmark = BENCHMARKS["general_retail"]
         sqft = SQFT_DEFAULTS["standard_retail"]
